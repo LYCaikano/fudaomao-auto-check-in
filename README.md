@@ -2,6 +2,10 @@
 
 兰州大学辅导猫查寝一键签到脚本。
 
+## 许可证
+
+本项目基于 [GNU General Public License v3.0](LICENSE)（GPL-3.0）发布。
+
 ## 使用
 
 ```bash
