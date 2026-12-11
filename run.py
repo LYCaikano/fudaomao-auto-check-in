@@ -44,6 +44,10 @@ UA = "Mozilla/5.0 (Linux; Android 15; wv) MicroMessenger/8.0.47"
 AES_KEY = b"QSfg26hg433BV42a"
 
 CTX = ssl.create_default_context()
+SSL_FALLBACK_CTX = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+SSL_FALLBACK_CTX.check_hostname = False
+SSL_FALLBACK_CTX.verify_mode = ssl.CERT_NONE
+_SSL_FALLBACK_WARNED = False
 
 PIC_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 
@@ -144,9 +148,48 @@ class SessionStore:
 
 # ---------- 兰大网关（登录 / 短信二次认证 / ST 票据） ----------
 
+def _is_cert_verify_error(e) -> bool:
+    """仅识别证书验证失败，避免把连接超时等其他错误误当成证书问题。"""
+    if isinstance(e, ssl.SSLCertVerificationError):
+        return True
+    reason = getattr(e, "reason", None) or e
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return True
+    text = str(reason).upper()
+    return "CERTIFICATE_VERIFY_FAILED" in text or "CERT VERIFY FAILED" in text
+
+
+def _open_https(req: urllib.request.Request, timeout=15, opener=None, fallback_opener=None):
+    """先验证证书；仅当证书验证失败时，警告并忽略证书错误重试同一请求。
+
+    fallback 仅作用于当前请求，不修改默认 CTX；正常请求不会跳过验证。
+    日志不打印完整 URL，避免泄露认证链中的 ticket/token。
+    """
+    global _SSL_FALLBACK_WARNED
+    try:
+        if opener is None:
+            return urllib.request.urlopen(req, context=CTX, timeout=timeout)
+        return opener.open(req, timeout=timeout)
+    except (urllib.error.URLError, OSError) as e:
+        if not _is_cert_verify_error(e):
+            raise
+        if not _SSL_FALLBACK_WARNED:
+            parts = urllib.parse.urlsplit(req.full_url)
+            target = parts.hostname or ""
+            if parts.port:
+                target += ":%d" % parts.port
+            target += parts.path
+            log("警告：%s 证书验证失败（%s），本次请求将忽略证书验证后重试"
+                "（每个进程仅警告一次）" % (target, e))
+            _SSL_FALLBACK_WARNED = True
+        if opener is None:
+            return urllib.request.urlopen(req, context=SSL_FALLBACK_CTX, timeout=timeout)
+        return fallback_opener.open(req, timeout=timeout)
+
+
 def _http(req: urllib.request.Request, timeout=15) -> str:
     try:
-        with urllib.request.urlopen(req, context=CTX, timeout=timeout) as r:
+        with _open_https(req, timeout=timeout) as r:
             return r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         if e.code >= 500:
@@ -240,6 +283,10 @@ class FdmClient:
         self.opener = urllib.request.build_opener(
             _NoRedirect, urllib.request.HTTPCookieProcessor(self.jar),
             urllib.request.HTTPSHandler(context=CTX))
+        # 同一 CookieJar 和禁重定向规则；仅证书验证失败时使用。
+        self.ssl_fallback_opener = urllib.request.build_opener(
+            _NoRedirect, urllib.request.HTTPCookieProcessor(self.jar),
+            urllib.request.HTTPSHandler(context=SSL_FALLBACK_CTX))
 
     def save_cookies(self):
         try:
@@ -260,7 +307,8 @@ class FdmClient:
         """无重定向 GET，返回 (HTTP code, Location)"""
         req = urllib.request.Request(url, headers={"User-Agent": UA})
         try:
-            with self.opener.open(req, timeout=15) as r:
+            with _open_https(req, timeout=15, opener=self.opener,
+                             fallback_opener=self.ssl_fallback_opener) as r:
                 return r.status, r.headers.get("Location")
         except urllib.error.HTTPError as e:
             return e.code, e.headers.get("Location")
@@ -299,7 +347,8 @@ class FdmClient:
             "Content-Type": "application/json;charset=UTF-8",
             "X-Requested-With": "XMLHttpRequest"})
         try:
-            with self.opener.open(req, timeout=20) as r:
+            with _open_https(req, timeout=20, opener=self.opener,
+                             fallback_opener=self.ssl_fallback_opener) as r:
                 text = r.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             if 300 <= e.code < 400:
